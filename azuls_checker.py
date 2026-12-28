@@ -12,61 +12,15 @@ import re
 import re as _re
 import struct
 import zipfile
-import socket
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 # ---------------------------------------------------------------------------
-# Windows drag-and-drop via ctypes (no extra installs needed)
+# Drag-and-drop: click the drop zone to select files. Real OS-level
+# drag-and-drop would require the optional tkinterdnd2 package; clicking
+# works the same way and never crashes. No files are ever executed.
 # ---------------------------------------------------------------------------
-try:
-    import ctypes
-
-    _user32 = ctypes.windll.user32
-    _shell32 = ctypes.windll.shell32
-
-    WM_DROPFILES = 0x0233
-    GWLP_WNDPROC = -4
-
-    # Win32 types (wintypes lacks LRESULT on some builds, so define explicitly)
-    _HWND = ctypes.c_void_p
-    _UINT = ctypes.c_uint
-    _WPARAM = ctypes.c_uintptr
-    _LPARAM = ctypes.c_longlong
-    _LRESULT = ctypes.c_longlong
-
-    def _install_drop_target(root, callback):
-        """Make a tkinter window accept dropped files (Windows only)."""
-        hwnd = _HWND(int(root.winfo_id()))
-        _shell32.DragAcceptFiles(hwnd, True)
-
-        WNDPROC = ctypes.WINFUNCTYPE(
-            _LRESULT, _HWND, _UINT, _WPARAM, _LPARAM,
-        )
-
-        old_proc = {"ptr": 0}
-
-        @WNDPROC
-        def new_proc(hwnd, msg, wparam, lparam):
-            if msg == WM_DROPFILES:
-                hdrop = wparam
-                n = _shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-                files = []
-                for i in range(n):
-                    buf = ctypes.create_unicode_buffer(260)
-                    _shell32.DragQueryFileW(hdrop, i, buf, 260)
-                    files.append(buf.value)
-                _shell32.DragFinish(hdrop)
-                root.after(0, lambda: callback(files))
-                return _LRESULT(0)
-            return _user32.CallWindowProcW(old_proc["ptr"], hwnd, msg, wparam, lparam)
-
-        old_proc["ptr"] = _user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc)
-        # keep a reference so the callback isn't garbage-collected
-        root._drop_proc = new_proc
-except Exception:  # pragma: no cover - non-Windows or ctypes issue
-    _install_drop_target = None
 
 
 # ---------------------------------------------------------------------------
@@ -298,11 +252,16 @@ class JarInfo:
     def __init__(self, path):
         self.path = path
         self.entries = []   # (name, size, data_bytes_or_None)
+        self.comment = b""  # ZIP archive comment
         self.error = None
 
     def parse(self):
         try:
             with zipfile.ZipFile(self.path) as z:
+                try:
+                    self.comment = z.comment or b""
+                except Exception:
+                    self.comment = b""
                 for info in z.infolist():
                     data = None
                     try:
@@ -313,6 +272,27 @@ class JarInfo:
                     self.entries.append((info.filename, info.file_size, data))
         except Exception as e:
             self.error = f"zip/jar read error: {e}"
+        return self
+
+    def _parse_from_bytes(self, data):
+        """Parse a ZIP archive from raw bytes (used for nested zips)."""
+        import io
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                try:
+                    self.comment = z.comment or b""
+                except Exception:
+                    self.comment = b""
+                for info in z.infolist():
+                    entry_data = None
+                    try:
+                        if info.file_size < 5_000_000:
+                            entry_data = z.read(info)
+                    except Exception:
+                        entry_data = None
+                    self.entries.append((info.filename, info.file_size, entry_data))
+        except Exception as e:
+            self.error = f"nested zip read error: {e}"
         return self
 
 
@@ -367,6 +347,138 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 def _looks_like_ip_port(s):
     return bool(IP_PORT_RE.search(s))
+
+
+def _is_zip(data):
+    return data[:4] == b"PK\x03\x04"
+
+
+def _calc_entropy(data):
+    """Shannon entropy of a byte sequence (0-8, higher = more random/packed)."""
+    if not data:
+        return 0.0
+    import math
+    freq = {}
+    for b in data:
+        freq[b] = freq.get(b, 0) + 1
+    ent = 0.0
+    length = len(data)
+    for count in freq.values():
+        p = count / length
+        ent -= p * math.log2(p)
+    return ent
+
+
+def _is_dotnet(pe):
+    """Check if PE is a .NET assembly by looking for the CLR header data directory."""
+    # .NET has the COM Descriptor directory at index 14 in data directories
+    try:
+        if not pe.is_pe or not pe.data:
+            return False
+        e_lfanew = struct.unpack_from("<I", pe.data, 0x3C)[0]
+        opt = e_lfanew + 24  # skip PE sig + COFF header (20 bytes)
+        magic = struct.unpack_from("<H", pe.data, opt)[0]
+        pe32_plus = magic == 0x20B
+        num_rva_off = opt + 112 if pe32_plus else opt + 92
+        num_rva = struct.unpack_from("<I", pe.data, num_rva_off)[0]
+        dd_start = num_rva_off + 4
+        if num_rva > 14:
+            com_off = dd_start + 14 * 8
+            if com_off + 8 <= len(pe.data):
+                com_rva, com_size = struct.unpack_from("<II", pe.data, com_off)
+                return com_rva != 0 and com_size != 0
+    except Exception:
+        pass
+    return False
+
+
+def _has_overlay(pe):
+    """Check if there is data appended after the PE image (overlay)."""
+    try:
+        if not pe.is_pe or not pe.sections or not pe.data:
+            return 0, 0
+        max_raw_end = 0
+        for sec in pe.sections:
+            raw_end = sec["PointerToRawData"] + sec["SizeOfRawData"]
+            if raw_end > max_raw_end:
+                max_raw_end = raw_end
+        if len(pe.data) > max_raw_end + 64:
+            return len(pe.data) - max_raw_end, max_raw_end
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _suspicious_section_name(name):
+    low = name.lower().strip("\x00").strip(".")
+    suspicious = {"packed", "aspack", "upack", "pepack", "petite", "nspress",
+                  "themida", "vmprotect", "obsidium", "xeliber", "mpress",
+                  "crunch", "pecompact", "fold", "neolite", "rcrypt"}
+    return low in suspicious or any(k in low for k in ("pack", "crypt", "protect", "vmp"))
+
+
+def _analyze_sections(pe):
+    """Return list of (severity, title, detail) findings about PE sections."""
+    findings = []
+    for sec in pe.sections:
+        name = sec["Name"].strip("\x00")
+        # Entropy check on raw data
+        try:
+            if sec["PointerToRawData"] and sec["SizeOfRawData"]:
+                raw = pe.data[sec["PointerToRawData"]:
+                              sec["PointerToRawData"] + sec["SizeOfRawData"]]
+                ent = _calc_entropy(raw)
+                if ent > 7.5:
+                    findings.append(("HIGH", f"High entropy section '{name}' ({ent:.2f})",
+                                     "Possible packed or encrypted code"))
+                elif ent > 6.5:
+                    findings.append(("MEDIUM", f"Elevated entropy section '{name}' ({ent:.2f})",
+                                     "Possibly compressed or obfuscated"))
+        except Exception:
+            pass
+        # Suspicious section name
+        if _suspicious_section_name(name):
+            findings.append(("HIGH", f"Suspicious section name '{name}'",
+                             "Commonly used by packers/protectors"))
+        # W+X section (writable + executable)
+        chars = sec.get("Characteristics", 0)
+        is_write = bool(chars & 0x80000000)   # IMAGE_SCN_MEM_WRITE
+        is_exec = bool(chars & 0x20000000)    # IMAGE_SCN_MEM_EXECUTE
+        if is_write and is_exec:
+            findings.append(("MEDIUM", f"Section '{name}' is writable+executable",
+                             "Potential code injection or shellcode"))
+    return findings
+
+
+def _analyze_pe_structure(pe):
+    """Additional PE structure anomalies."""
+    findings = []
+    try:
+        if not pe.is_pe or not pe.data:
+            return findings
+        # .NET detection
+        if _is_dotnet(pe):
+            findings.append(("INFO", ".NET assembly detected",
+                             "Managed code — review IL for suspicious calls"))
+        # Overlay data
+        overlay_size, overlay_off = _has_overlay(pe)
+        if overlay_size > 0:
+            findings.append(("MEDIUM", f"Overlay data appended ({overlay_size} bytes)",
+                             "Data appended after PE — may be embedded payload or installer"))
+        # Entry point outside known sections
+        if pe.entry_rva and pe.sections:
+            entry_in_section = False
+            for sec in pe.sections:
+                sec_vsize = max(sec["VirtualSize"], sec["SizeOfRawData"])
+                if sec["VirtualAddress"] <= pe.entry_rva < sec["VirtualAddress"] + sec_vsize:
+                    entry_in_section = True
+                    break
+            if not entry_in_section:
+                findings.append(("MEDIUM", "Entry point outside known sections",
+                                 "Unusual entry point location — possible obfuscation"))
+    except Exception:
+        pass
+    return findings
 
 
 def _is_plain_domain(s):
@@ -464,26 +576,51 @@ def analyze_pe(pe):
                 findings.append(("LOW", f"Suspicious string ('{kw}')", s[:120]))
                 break
 
+    # --- PE section & structure analysis ---
+    findings.extend(_analyze_sections(pe))
+    findings.extend(_analyze_pe_structure(pe))
+
     return findings
 
 
-def analyze_jar(jar):
+def analyze_jar(jar, depth=0):
+    if depth > 3:
+        return []
     findings = []
     strings_all = []
-    class_names = []
+
+    # Scan ZIP archive comment
+    if jar.comment:
+        strings_all.extend(extract_strings(jar.comment, min_len=4))
+
     for name, size, data in jar.entries:
-        class_names.append(name)
+        # Scan entry name (filename inside the zip)
+        strings_all.extend(extract_strings(name.encode("utf-8", "replace"), min_len=4))
+
         if data is None:
             continue
+
         strings_all.extend(extract_strings(data, min_len=6))
         low = data.lower()
+
         # JAR dangerous API usage by string
         for sig in JAR_DANGEROUS:
             if sig.lower().encode() in low:
                 findings.append(("MEDIUM", f"JAR uses {sig}", name))
                 break
 
-    # Webhook / C2 URLs inside jar
+        # Recurse into nested zip inside this zip/jar
+        if depth < 3 and _is_zip(data):
+            try:
+                nested_jar = JarInfo("")
+                nested_jar._parse_from_bytes(data)
+                nested_findings = analyze_jar(nested_jar, depth + 1)
+                for sev, title, detail in nested_findings:
+                    findings.append((sev, title, f"[nested: {name}] {detail}"))
+            except Exception:
+                pass
+
+    # Webhook / C2 URLs inside jar (including entry names and comment)
     for s in strings_all:
         if WEBHOOK_RE.search(s):
             findings.append(("CRITICAL", "Webhook URL inside JAR", s))
@@ -569,8 +706,7 @@ class AzulsApp:
         self.results = {}        # path -> dict
 
         self._build_ui()
-        if _install_drop_target is not None:
-            _install_drop_target(root, self.on_files_dropped)
+        self.status_var.set("Ready — click the drop zone or Browse to select .jar / .zip / .dll / .exe files")
 
     # -- UI --
     def _build_ui(self):
@@ -588,7 +724,7 @@ class AzulsApp:
         drop = tk.Frame(self.root, bg="#1e293b", highlightbackground="#38bdf8",
                         highlightthickness=2, bd=0)
         drop.pack(fill="x", padx=16, pady=8)
-        self.drop_label = tk.Label(drop, text="📂 Drag & drop .jar / .dll / .exe files here\n(or click Browse)",
+        self.drop_label = tk.Label(drop, text="📂 Drag & drop .jar / .zip / .dll / .exe files here\n(or click to select files)",
                                    font=("Segoe UI", 13), fg="#cbd5e1", bg="#1e293b",
                                    cursor="hand2", justify="center")
         self.drop_label.pack(pady=22)
@@ -710,6 +846,9 @@ class AzulsApp:
             self.result_text.insert("end", "\n" + "=" * 72 + "\n")
             self.result_text.insert("end", f"FILE: {res['path']}\n")
             self.result_text.insert("end", f"TYPE: {res['filetype']}   SIZE: {res['size']} bytes\n")
+            if res.get("pe_info"):
+                for line in res["pe_info"]:
+                    self.result_text.insert("end", f"    {line}\n")
             self.result_text.insert("end", f"VERDICT: {res['verdict']}   (risk score {res['score']})\n")
             self.result_text.insert("end", "-" * 72 + "\n")
             if res.get("error"):
@@ -761,6 +900,20 @@ class AzulsApp:
             else:
                 res["filetype"] = f"PE ({pe.machine:#x})"
                 res["findings"] = analyze_pe(pe)
+                # PE metadata for display
+                pe_info = []
+                pe_info.append(f"Sections: {len(pe.sections)}")
+                pe_info.append(f"Entry point: {hex(pe.entry_rva) if pe.entry_rva else 'N/A'}")
+                pe_info.append(f"Image base: {hex(pe.image_base) if pe.image_base else 'N/A'}")
+                if pe.imports:
+                    dlls = sorted({d for d, _ in pe.imports})
+                    pe_info.append(f"Import DLLs: {', '.join(dlls[:8])}{'...' if len(dlls) > 8 else ''}")
+                if pe.exports:
+                    pe_info.append(f"Exports: {len(pe.exports)} functions")
+                overlay_size, overlay_off = _has_overlay(pe)
+                if overlay_size > 0:
+                    pe_info.append(f"Overlay: {overlay_size} bytes appended")
+                res["pe_info"] = pe_info
         else:
             # generic: string scan only
             try:
