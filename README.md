@@ -1,3 +1,4 @@
+<img width="820" height="570" alt="demo" src="https://github.com/user-attachments/assets/a405e611-2faa-4e9a-b4cc-1aff98d692a8" />
 # Azuls Checker — Static JAR / DLL / EXE Malware Scanner
 
 A drag-and-drop static-analysis scanner. It **never executes or loads** the target
