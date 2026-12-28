@@ -84,4 +84,5 @@ Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Good first are
 
 ## License
 
-[MIT](LICENSE) — or replace with whatever you've actually chosen; add a `LICENSE` file at the repo root if one isn't there yet, since many people won't use an unlicensed tool.
+[MIT](LICENSE)
+
