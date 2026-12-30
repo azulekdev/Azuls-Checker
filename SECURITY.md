@@ -19,7 +19,7 @@ Use GitHub's private reporting instead:
 2. Click **Report a vulnerability**
 3. Describe the problem and, if possible, include a minimal reproducer
 
-If you can't use GitHub's private reporting, email **YOUR-EMAIL-HERE** with the subject `Azuls Checker security report`.
+If you can't use GitHub's private reporting, email **azulyt.biznes@gmail.com** with the subject `Azuls Checker security report`.
 
 This is a small, maintainer-run project, so response times are best effort. You can expect an acknowledgement within about **7 days** and a status update after that. Please give us a reasonable window to ship a fix before disclosing publicly (we suggest **90 days**, sooner if a fix is released).
 
