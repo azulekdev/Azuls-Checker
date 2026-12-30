@@ -5,12 +5,9 @@
 [![No install required](https://img.shields.io/badge/install-none%20required-brightgreen.svg)]()
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-<img width="820" height="570" alt="demo" src="https://github.com/user-attachments/assets/a405e611-2faa-4e9a-b4cc-1aff98d692a8" />
 > A drag-and-drop static-analysis scanner that **never executes or loads** the target file. It reads file structure only — ZIP/JAR entries, PE headers, imports, strings, code addresses — and reports concrete RAT / worm / trojan indicators.
 
-![Azuls Checker screenshot — drag-and-drop scan results showing CLEAN / SUSPICIOUS / THREAT DETECTED verdicts](docs/demo.gif)
-
-*(replace the image above with a real screenshot/GIF — see "Adding a demo" below)*
+<img width="820" height="570" alt="demo" src="https://github.com/user-attachments/assets/a405e611-2faa-4e9a-b4cc-1aff98d692a8" />
 
 ## Why
 
@@ -18,61 +15,65 @@ I kept running into sketchy `.jar`/`.dll` files I didn't fully trust before runn
 
 ## What it detects
 
-Threat verdicts are tuned for **near-zero false positives** — it only flags concrete indicators, not vibes:
+Threat verdicts are tuned for **near-zero false positives** — only concrete indicators can produce `THREAT DETECTED`:
 
-- **Webhook URLs** — Discord / Slack / webhook.site / canarytokens (data exfiltration / C2)
-- **Hardcoded public IP:port** — possible C2 beacon address (loopback/private IPs ignored)
-- **Process-injection import combos** — `VirtualAllocEx` + `WriteProcessMemory` + `CreateRemoteThread`, etc.
-- **Download + execute APIs** — `URLDownloadToFile`, `WinExec`, `ShellExecute`, `CreateProcess`
-- **Base64 blobs + networking APIs** — possible encoded payload/shellcode
+- **Hardcoded webhooks** — full Discord / Slack / Telegram-bot URLs with an embedded token (plain `discord.gg` invites and docs are ignored)
+- **Hardcoded public IP:port** and **URLs pointing at raw public IPs** — possible C2 (loopback, LAN, documentation ranges and public DNS servers are ignored)
+- **Process-injection import chains** — alloc + write + remote-execute (`VirtualAllocEx` + `WriteProcessMemory` + `CreateRemoteThread`, NT-API variants, process hollowing). A partial chain is only informational.
+- **Stealer pattern** — paths of 2+ credential stores in one file (Discord `leveldb`, browser profiles, crypto wallets, Telegram, Steam, Minecraft launcher accounts)
+- **Encoded payloads** — a base64-encoded EXE hidden in any text/class/exe, PowerShell `-enc` commands, `certutil -urlcache`, `bitsadmin /transfer`, `mshta http://...`
+- **Archive tricks** — Zip Slip paths (`../`), executables disguised as images/text, deceptive double extensions (`invoice.pdf.exe`), password-protected executables, zip bombs
 
-URLs, domains, and keywords are shown for transparency but **do not** trigger a threat verdict on their own — this keeps clean system files like `kernel32.dll` from being flagged.
+`SUSPICIOUS` (worth a manual look, never a hard verdict): download-then-execute import pairs, packed-looking executables, Java code that runs shell commands / loads classes / captures the screen *and* talks to the network, dynamic-DNS/tunnel hosts, payload-hosting URLs.
+
+Everything else (URLs, domains, networking imports, `Runtime.exec` on its own...) is shown for transparency but **never changes the verdict**. Classes belonging to bundled libraries (libby, bStats, Kyori, OkHttp, Netty, ...) are ignored by the behaviour rules, so ordinary plugins aren't flagged for what their dependencies do.
 
 ## Supported files
 
-`.jar`, `.zip`, `.dll`, `.exe` (and any file via generic string scan)
+`.jar`, `.zip`, `.dll`, `.exe` (+ `.sys .scr .ocx .class .war ...`). Files are identified by **content**, not extension.
+
+**Archives are scanned recursively**: every EXE/DLL inside a ZIP/JAR gets a full PE analysis, nested archives are opened (depth-limited), and the report shows which entry each finding came from. Decompression is capped so zip bombs can't hurt the scanner.
 
 ## Quick start
 
-Requires Python 3.8+. No installation needed:
+Requires Python 3.8+. The scanner itself has no dependencies:
 
 ```bash
-python3 azuls_checker.py
+python3 azuls_checker.py                 # open the GUI
+python3 azuls_checker.py test_fixture.dll   # scan from the command line
 ```
 
-Then:
+GUI: drag & drop files **or folders** (or click Browse / Add folder), click **Scan selected**, read the colour-coded verdict per file, optionally **Save report** (.txt or .json).
 
-1. Drag & drop files onto the drop zone, **or** click "Browse files"
-2. Click "Scan selected"
-3. Results show per-file: **CLEAN / SUSPICIOUS / THREAT DETECTED** plus each finding
-
-Try it instantly on the included fixture:
-
-```bash
-python3 azuls_checker.py test_fixture.dll
-```
+Drag & drop is optional and needs one package: `pip install tkinterdnd2`. Without it the GUI still works, you just click instead of dropping.
 
 ## Running headless / in CI
 
-<!-- Fill this in once a CLI flag exists — this is one of the highest-value things you can add.
-Example target syntax:
+```bash
+python3 azuls_checker.py build/libs/*.jar dist/          # files and/or folders (recursive)
+python3 azuls_checker.py app.zip --json > report.json
+python3 azuls_checker.py app.zip --fail-on suspicious
+```
 
-    python3 azuls_checker.py --headless --fail-on=THREAT path/to/build/*.jar
-
-Exits non-zero on THREAT DETECTED, so you can gate a CI pipeline on it. -->
-
-A headless/CLI mode (no GUI, exit code reflects verdict) makes this usable as a CI gate — e.g. scanning build artifacts before they're published. If this doesn't exist yet, it's a great first contribution (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+| Exit code | Meaning |
+|---|---|
+| 0 | clean |
+| 1 | suspicious (only with `--fail-on suspicious`) |
+| 2 | threat detected |
+| 3 | nothing could be scanned |
 
 ## How it works
 
-- Pure static parsing — the target file is never run
-- **JAR/ZIP**: lists entries, scans class/resource bytes for webhooks, URLs, IP:port, dangerous Java APIs
-- **PE (DLL/EXE)**: parses DOS/NT headers, sections, import & export tables, extracts ASCII + UTF-16 strings, flags suspicious imports and strings
+- Pure static parsing — the target is never run, loaded or extracted to disk
+- **PE (DLL/EXE)**: DOS/NT headers (PE32 and PE32+), sections, import/export tables, overlay (Authenticode signatures excluded), embedded PE images, packer/entropy heuristics, ASCII + UTF-16 strings
+- **JAR/ZIP**: every entry is sniffed by magic bytes; EXEs/archives become child scans, `.class` files are parsed through their constant pool (so detection matches real method references, not random substrings), text entries are string-scanned. Documentation files (README, LICENSE, ...) are scanned with downgraded severities.
+- Every file is hashed (SHA-256) so results can be looked up on VirusTotal
 
 ## Files in this repo
 
-- `azuls_checker.py` — the scanner (single file, run with Python 3)
-- `test_fixture.dll` — a demo file showing what gets flagged, so you can see it's not "everything is always clean"
+- `azuls_checker.py` — the scanner (single file, standard library only)
+- `test_fixture.dll` — a demo file showing what gets flagged
+- `tests/test_scanner.py` — regression tests: `python -m unittest discover -s tests -v`
 
 ## Note on accuracy
 
@@ -80,9 +81,8 @@ No scanner can guarantee 100% detection. This tool is biased toward **zero false
 
 ## Contributing
 
-Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: headless/CLI mode, more import-table signatures, additional file format support.
+Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: more detection rules, `.tar.gz` / `.7z` / `.rar` support, delay-load imports, an allowlist file for your own trusted domains/libraries.
 
 ## License
 
 [MIT](LICENSE)
-
